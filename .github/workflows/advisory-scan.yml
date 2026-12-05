@@ -1,0 +1,103 @@
+# Reusable advisory scan for what Dependabot cannot watch: GitHub Actions
+# pinned by commit SHA, and the operating-system packages and base layers of
+# a repository's Docker images. Findings upload as SARIF to code scanning, so
+# they appear as alerts in the calling repository's Security tab. A job fails
+# only when a tool fails. See docs/advisory-scan.md for the caller snippet.
+name: Advisory scan
+
+on:
+  workflow_call:
+    inputs:
+      dockerfiles:
+        description: >-
+          JSON array of "path[:context]" strings, one per image to build and
+          scan, for example '["Dockerfile", "backend/Dockerfile:."]'. The
+          context defaults to the repository root. Leave empty to scan
+          actions only.
+        type: string
+        required: false
+        default: ""
+
+permissions: {}
+
+jobs:
+  actions:
+    name: Known-vulnerable actions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # upload SARIF to code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      # zizmor runs online so known-vulnerable-actions can query the GitHub
+      # Advisory Database for every `uses:`, SHA pins included. zizmor has no
+      # flag to run a single audit, so jq keeps only that audit's results;
+      # the offline audits belong to each repository's own CI.
+      - name: Run zizmor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          uvx zizmor@1.33.1 --format sarif --no-exit-codes --no-progress . > zizmor-all.sarif
+          jq '.runs |= map(.results |= map(select(.ruleId == "zizmor/known-vulnerable-actions")))' \
+            zizmor-all.sarif > zizmor.sarif
+          echo "known-vulnerable-actions findings: $(jq '[.runs[].results[]] | length' zizmor.sarif)"
+
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: zizmor.sarif
+          category: advisory-scan-actions
+
+  images:
+    name: Image ${{ matrix.entry }}
+    if: inputs.dockerfiles != '' && inputs.dockerfiles != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      security-events: write # upload SARIF to code scanning
+    strategy:
+      fail-fast: false
+      matrix:
+        entry: ${{ fromJSON(inputs.dockerfiles) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        env:
+          ENTRY: ${{ matrix.entry }}
+        run: |
+          set -euo pipefail
+          dockerfile="${ENTRY%%:*}"
+          context=.
+          if [[ "$ENTRY" == *:* ]]; then context="${ENTRY#*:}"; fi
+          docker buildx build --platform linux/amd64 --load \
+            --file "$dockerfile" --tag advisory-scan:local "$context"
+          echo "CATEGORY=advisory-scan-image-${dockerfile//\//-}" >> "$GITHUB_ENV"
+
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          scan-type: image
+          image-ref: advisory-scan:local
+          scanners: vuln
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+          limit-severities-for-sarif: true
+          format: sarif
+          output: trivy.sarif
+
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy.sarif
+          category: ${{ env.CATEGORY }}

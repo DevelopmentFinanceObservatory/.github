@@ -12,6 +12,10 @@ This repository holds the defaults that apply across the [Development Finance Ob
 - `.github/pull_request_template.md`: the default pull request description.
 - `LICENSE`: MIT.
 
+## Advisory scan
+
+`.github/workflows/advisory-scan.yml` is a reusable workflow that each repository calls weekly. It looks up known advisories for SHA-pinned GitHub Actions and for the packages in the repository's Docker images, and files them as code-scanning alerts. [docs/advisory-scan.md](docs/advisory-scan.md) lists what it scans and shows the caller workflow.
+
 ## How the defaults work
 
 GitHub applies a file in this repository to every public repository in the organisation that has no file of its own of the same kind. A repository that has its own `.github/ISSUE_TEMPLATE/` directory or its own pull request template keeps it, and the default is not merged in. Edits here take effect on `main`.
