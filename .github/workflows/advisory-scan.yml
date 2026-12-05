@@ -12,11 +12,11 @@ on:
         description: >-
           JSON array of "path[:context]" strings, one per image to build and
           scan, for example '["Dockerfile", "backend/Dockerfile:."]'. The
-          context defaults to the repository root. Leave empty to scan
+          context defaults to the repository root. Leave as '[]' to scan
           actions only.
         type: string
         required: false
-        default: ""
+        default: "[]"
 
 permissions: {}
 
@@ -28,6 +28,7 @@ jobs:
     permissions:
       contents: read
       security-events: write # upload SARIF to code scanning
+      actions: read # upload-sarif reads the workflow run on private repositories
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,14 +40,24 @@ jobs:
 
       # zizmor runs online so known-vulnerable-actions can query the GitHub
       # Advisory Database for every `uses:`, SHA pins included. zizmor has no
-      # flag to run a single audit, so jq keeps only that audit's results;
-      # the offline audits belong to each repository's own CI.
+      # flag to run a single audit, so a temporary config disables the other
+      # online audits (and the two that use the API when a token is present)
+      # to keep API calls to the advisory lookup, and jq keeps only that
+      # audit's results as a guard. The offline audits belong to each
+      # repository's own CI, and the repository's zizmor.yml is not read.
       - name: Run zizmor
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          uvx zizmor@1.33.1 --format sarif --no-exit-codes --no-progress . > zizmor-all.sarif
+          config="$RUNNER_TEMP/zizmor-advisory.yml"
+          {
+            echo "rules:"
+            for rule in archived-uses impostor-commit ref-confusion ref-version-mismatch stale-action-refs typosquat-uses; do
+              printf '  %s:\n    disable: true\n' "$rule"
+            done
+          } > "$config"
+          uvx zizmor@1.33.1 --config "$config" --format sarif --no-exit-codes --no-progress . > zizmor-all.sarif
           jq '.runs |= map(.results |= map(select(.ruleId == "zizmor/known-vulnerable-actions")))' \
             zizmor-all.sarif > zizmor.sarif
           echo "known-vulnerable-actions findings: $(jq '[.runs[].results[]] | length' zizmor.sarif)"
@@ -58,16 +69,17 @@ jobs:
 
   images:
     name: Image ${{ matrix.entry }}
-    if: inputs.dockerfiles != '' && inputs.dockerfiles != '[]'
+    if: toJSON(fromJSON(inputs.dockerfiles || '[]')) != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
       security-events: write # upload SARIF to code scanning
+      actions: read # upload-sarif reads the workflow run on private repositories
     strategy:
       fail-fast: false
       matrix:
-        entry: ${{ fromJSON(inputs.dockerfiles) }}
+        entry: ${{ fromJSON(inputs.dockerfiles || '[]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,9 +93,17 @@ jobs:
           dockerfile="${ENTRY%%:*}"
           context=.
           if [[ "$ENTRY" == *:* ]]; then context="${ENTRY#*:}"; fi
+          while [[ "$dockerfile" == ./* ]]; do dockerfile="${dockerfile#./}"; done
+          while [[ "$context" == ./* ]]; do context="${context#./}"; done
+          if [[ -z "$context" ]]; then context=.; fi
           docker buildx build --platform linux/amd64 --load \
             --file "$dockerfile" --tag advisory-scan:local "$context"
-          echo "CATEGORY=advisory-scan-image-${dockerfile//\//-}" >> "$GITHUB_ENV"
+          # The category names the whole entry: a readable form of the path and
+          # context plus a hash of the normalised pair, so entries that differ
+          # only in separators ("a/b-Dockerfile", "a-b/Dockerfile") stay apart.
+          label="$(printf '%s@%s' "$dockerfile" "$context" | tr -c 'A-Za-z0-9._\n-' '-' | cut -c1-60)"
+          hash="$(printf '%s\n%s' "$dockerfile" "$context" | sha256sum | cut -c1-8)"
+          echo "CATEGORY=advisory-scan-image-${label}-${hash}" >> "$GITHUB_ENV"
 
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
