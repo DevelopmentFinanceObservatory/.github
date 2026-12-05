@@ -2,7 +2,10 @@
 # pinned by commit SHA, and the operating-system packages and base layers of
 # a repository's Docker images. Findings upload as SARIF to code scanning, so
 # they appear as alerts in the calling repository's Security tab. A job fails
-# only when a tool fails. See docs/advisory-scan.md for the caller snippet.
+# only when a tool fails. With code-scanning: false, for private repositories
+# without GitHub Code Security, nothing uploads: findings go to the job
+# summary as a table and the job fails when there is any. See
+# docs/advisory-scan.md for the caller snippet.
 name: Advisory scan
 
 on:
@@ -17,6 +20,15 @@ on:
         type: string
         required: false
         default: "[]"
+      code-scanning:
+        description: >-
+          Upload findings as SARIF to code scanning (true). Pass false for a
+          private repository without GitHub Code Security: findings then go
+          to the job summary as a table, and the job fails when there is at
+          least one.
+        type: boolean
+        required: false
+        default: true
 
 permissions: {}
 
@@ -63,9 +75,35 @@ jobs:
           echo "known-vulnerable-actions findings: $(jq '[.runs[].results[]] | length' zizmor.sarif)"
 
       - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        if: inputs.code-scanning
         with:
           sarif_file: zizmor.sarif
           category: advisory-scan-actions
+
+      - name: Report findings in the job summary
+        if: ${{ !inputs.code-scanning }}
+        run: |
+          set -euo pipefail
+          count="$(jq '[.runs[].results[]] | length' zizmor.sarif)"
+          {
+            echo "## Known-vulnerable actions"
+            if [[ "$count" == 0 ]]; then
+              echo "No findings."
+            else
+              echo "| Rule | File | Line | Message |"
+              echo "| --- | --- | --- | --- |"
+              jq -r '.runs[].results[] | [
+                  .ruleId,
+                  .locations[0].physicalLocation.artifactLocation.uri,
+                  (.locations[0].physicalLocation.region.startLine // ""),
+                  .message.text
+                ] | map(tostring | gsub("\\|"; "\\|") | gsub("\n"; " ")) | "| " + join(" | ") + " |"' zizmor.sarif
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$count" != 0 ]]; then
+            echo "::error::$count known-vulnerable action finding(s); see the job summary"
+            exit 1
+          fi
 
   images:
     name: Image ${{ matrix.entry }}
@@ -118,6 +156,35 @@ jobs:
           output: trivy.sarif
 
       - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        if: inputs.code-scanning
         with:
           sarif_file: trivy.sarif
           category: ${{ env.CATEGORY }}
+
+      - name: Report findings in the job summary
+        if: ${{ !inputs.code-scanning }}
+        env:
+          ENTRY: ${{ matrix.entry }}
+        run: |
+          set -euo pipefail
+          count="$(jq '[.runs[].results[]] | length' trivy.sarif)"
+          {
+            echo "## Image $ENTRY"
+            if [[ "$count" == 0 ]]; then
+              echo "No findings."
+            else
+              echo "| Package | Installed | Fixed | Advisory | Severity |"
+              echo "| --- | --- | --- | --- | --- |"
+              jq -r '.runs[].results[] | .message.text as $t | [
+                  ($t | capture("Package: (?<v>[^\\n]*)").v),
+                  ($t | capture("Installed Version: (?<v>[^\\n]*)").v),
+                  ($t | capture("Fixed Version: (?<v>[^\\n]*)").v? // ""),
+                  .ruleId,
+                  ($t | capture("Severity: (?<v>[^\\n]*)").v)
+                ] | map(gsub("\\|"; "\\|")) | "| " + join(" | ") + " |"' trivy.sarif
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$count" != 0 ]]; then
+            echo "::error::$count vulnerability finding(s) in $ENTRY; see the job summary"
+            exit 1
+          fi

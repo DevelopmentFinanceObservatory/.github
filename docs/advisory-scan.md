@@ -1,6 +1,6 @@
 # Advisory scan
 
-`.github/workflows/advisory-scan.yml` is a reusable workflow that looks up known advisories in two places Dependabot cannot watch: GitHub Actions pinned by commit SHA, and the Docker images a repository builds. Each repository calls it once a week. Findings upload as SARIF to code scanning and appear as alerts in the calling repository's Security tab. A job fails only when a tool fails.
+`.github/workflows/advisory-scan.yml` is a reusable workflow that looks up known advisories in two places Dependabot cannot watch: GitHub Actions pinned by commit SHA, and the Docker images a repository builds. Each repository calls it once a week. Findings upload as SARIF to code scanning and appear as alerts in the calling repository's Security tab. A job fails only when a tool fails, unless the caller passes `code-scanning: false` (see [Private repositories without Code Security](#private-repositories-without-code-security)).
 
 ## What it scans
 
@@ -13,6 +13,7 @@ The `images` job runs once per entry in the `dockerfiles` input. It builds the i
 | Input         | Default | Meaning                                                                                                                                                                                                         |
 | ------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `dockerfiles` | `[]`    | JSON array of `"path[:context]"` strings. `path` is the Dockerfile and `context` the build context, both relative to the repository root. The context defaults to the root. `[]` or empty skips the image scan. |
+| `code-scanning` | `true` | Upload findings as SARIF to code scanning. Pass `false` for a private repository without GitHub Code Security. |
 
 Builds take no build arguments or secrets.
 
@@ -41,4 +42,18 @@ jobs:
       dockerfiles: '["Dockerfile"]'
 ```
 
-A repository with no image leaves out `with:`. Code scanning must be available to the repository, which it is for every public repository.
+A repository with no image leaves out `with:`. With the default `code-scanning: true`, code scanning must be available to the repository, which it is for every public repository.
+
+## Private repositories without Code Security
+
+On a private repository without GitHub Code Security, the SARIF upload fails with "Code Security must be enabled for this repository to use code scanning". Pass `code-scanning: false` in `with:`:
+
+```yaml
+    with:
+      code-scanning: false
+      dockerfiles: '["Dockerfile"]'
+```
+
+Both jobs still produce the same SARIF, then skip the upload. Each job writes its findings to the job summary instead: a table of rule, file, line, and message for actions, and package, installed version, fixed version, advisory id, and severity for each image. A job fails when it has at least one finding, so the weekly run goes red and GitHub notifies the repository's watchers. A tool error fails the job in either mode. Findings are not tracked between runs: the run stays red until the advisory is fixed, and nothing can be dismissed.
+
+The reusable workflow's jobs still request `security-events: write` and `actions: read`, because job permissions cannot depend on an input. A called workflow cannot hold more than its caller grants, so the caller keeps the same `permissions:` block as in the snippet above.
